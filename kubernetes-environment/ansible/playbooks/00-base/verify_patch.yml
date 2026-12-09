@@ -1,0 +1,22 @@
+---
+- name: Verify patch
+  hosts: all
+  become: false
+  gather_facts: false
+  tasks:
+
+    - name: List remaining updates
+      ansible.builtin.command: apt list --upgradable
+      register: remaining
+      changed_when: false
+
+    - name: Check reboot marker
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_flag
+
+    - name: Display patch status
+      ansible.builtin.debug:
+        msg:
+          - "Pending: {{ remaining.stdout_lines[1:] | length }}"
+          - "Reboot required: {{ reboot_flag.stat.exists }}"

@@ -48,7 +48,7 @@
           - nfs-common
         state: present
         update_cache: true
-        
+
     - name: Definir Fish como shell padrao para os usuarios
       ansible.builtin.user:
         name: "{{ item }}"

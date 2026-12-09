@@ -1,0 +1,22 @@
+---
+- name: Patch linux
+  hosts: all
+  become: true
+  tasks:
+
+  - name: Refresh package cache
+    ansible.builtin.apt:
+      update_cache: true
+
+  - name: Apply safe package upgrades
+    ansible.builtin.apt:
+      upgrade: safe
+
+  - name: Check reboot requirement
+    ansible.builtin.stat:
+      path: /var/run/reboot-required
+    register: reboot_flag
+
+  - name: Report reboot requirement
+    ansible.builtin.debug:
+      msg: "Reboot required: {{ reboot_flag.stat.exists }}"

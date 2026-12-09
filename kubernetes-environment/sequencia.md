@@ -32,10 +32,7 @@ ssh -i ~/.ssh/id_terraform root@10.0.39.5 'for id in {9400..9408}; do new_id=$((
 
 ssh -i ~/.ssh/id_terraform root@10.0.39.5 'for id in {11400..11408}; do new_id=$((id-2000)); name=$(qm config $id | awk "/^name:/{print \$2}"); qm clone $id $new_id --full --storage storage-vms --name "${name}" && qm start $new_id; done'
 
-
-
-
-
+#################################################################################################
 cd ansible
 cat inventory.yml
 for ip in 10.0.39.{40..45} 10.0.39.{61..63} 10.0.39.70; do ssh-keygen -R $ip 2>/dev/null; ssh-copy-id -i ~/.ssh/id_terraform.pub -o StrictHostKeyChecking=no connect@$ip; done
