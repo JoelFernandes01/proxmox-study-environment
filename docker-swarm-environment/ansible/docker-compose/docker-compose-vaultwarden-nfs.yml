@@ -1,0 +1,65 @@
+version: '3.8'
+
+services:
+  vaultwarden:
+    image: vaultwarden/server:latest
+    environment:
+      - WEBSOCKET_ENABLED=true
+      - SIGNUPS_ALLOWED=true
+      - LOG_FILE=/data/vaultwarden.log
+    volumes:
+      - vaultwarden-nfs:/data
+    networks:
+      - traefik-public
+    deploy:
+      mode: replicated
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == worker
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 1G
+        reservations:
+          cpus: '0.1'
+          memory: 128M
+      labels:
+        - "traefik.enable=true"
+        - "traefik.docker.network=traefik-public"
+        
+        # Roteamento HTTP (Porta 80)
+        - "traefik.http.routers.vaultwarden.rule=Host(`vault.nverse.local`)"
+        - "traefik.http.routers.vaultwarden.entrypoints=web"
+        - "traefik.http.routers.vaultwarden.service=vaultwarden"
+        - "traefik.http.services.vaultwarden.loadbalancer.server.port=80"
+        
+        # Roteamento HTTPS (Porta 443) - Resolve o 404 no HTTPS e habilita o Subtle Crypto API no navegador
+        - "traefik.http.routers.vaultwarden-secure.rule=Host(`vault.nverse.local`)"
+        - "traefik.http.routers.vaultwarden-secure.entrypoints=websecure"
+        - "traefik.http.routers.vaultwarden-secure.tls=true"
+        - "traefik.http.routers.vaultwarden-secure.service=vaultwarden"
+        
+        # Roteamento WebSockets HTTP (Porta 3012)
+        - "traefik.http.routers.vaultwarden-ws.rule=Host(`vault.nverse.local`) && PathPrefix(`/notifications/hub`)"
+        - "traefik.http.routers.vaultwarden-ws.entrypoints=web"
+        - "traefik.http.routers.vaultwarden-ws.service=vaultwarden-ws"
+        - "traefik.http.services.vaultwarden-ws.loadbalancer.server.port=3012"
+
+        # Roteamento WebSockets HTTPS (Porta 3012)
+        - "traefik.http.routers.vaultwarden-ws-secure.rule=Host(`vault.nverse.local`) && PathPrefix(`/notifications/hub`)"
+        - "traefik.http.routers.vaultwarden-ws-secure.entrypoints=websecure"
+        - "traefik.http.routers.vaultwarden-ws-secure.tls=true"
+        - "traefik.http.routers.vaultwarden-ws-secure.service=vaultwarden-ws"
+
+volumes:
+  vaultwarden-nfs:
+    driver: local
+    driver_opts:
+      type: nfs
+      o: "addr=10.0.39.30,rw,nfsvers=3,nolock,soft"
+      device: ":/srv/nfs/vaultwarden"
+
+networks:
+  traefik-public:
+    external: true
