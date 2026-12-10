@@ -15,8 +15,9 @@
 - import_playbook: playbooks/02-loadbalancer/02-configura-keepalived.yml
 - import_playbook: playbooks/02-loadbalancer/03-configura-haproxy.yml
 
-# FASE 03: BOOTSTRAP DO CLUSTER KUBERNETES
+# FASE 03: BOOTSTRAP DO CLUSTER KUBERNETES (COM ETCD EXTERNO)
 - import_playbook: playbooks/03-kubernetes/04-prepara-k8s-prereqs.yml
+- import_playbook: playbooks/03-kubernetes/04b-instala-etcd-externo.yml
 - import_playbook: playbooks/03-kubernetes/05-init-control-plane-01.yml
 - import_playbook: playbooks/03-kubernetes/06-gera-tokens-join.yml
 - import_playbook: playbooks/03-kubernetes/07-join-control-planes.yml

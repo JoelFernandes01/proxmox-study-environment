@@ -1,5 +1,5 @@
 ---
-- name: 16 - Validação E2E da Saúde do Cluster Kubernetes
+- name: 19 - Validação E2E da Saúde do Cluster Kubernetes
   hosts: k8s-control-plane-01
   become: true
   vars:
@@ -13,11 +13,29 @@
       failed_when: nodes_not_ready.stdout != "0"
       changed_when: false
 
-    - name: 2. Validar o Quórum do etcd (3 membros ativos)
+    - name: 2a. Validar o Quórum do etcd externo (3 membros ativos)
       ansible.builtin.shell: >
-        kubectl exec -n kube-system $(kubectl get pods -n kube-system -l component=etcd --kubeconfig={{ kubeconfig_path }} --no-headers | head -n1 | awk '{print $1}') --kubeconfig={{ kubeconfig_path }} -- etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key member list | grep -c 'started'
-      register: etcd_members_count
-      failed_when: etcd_members_count.stdout != "3"
+        ETCDCTL_API=3 /usr/local/bin/etcdctl
+        --endpoints=https://{{ hostvars[groups['k8s_etcd'][0]]['ansible_host'] }}:2379
+        --cacert=/etc/etcd/pki/ca.crt
+        --cert=/etc/etcd/pki/server.crt
+        --key=/etc/etcd/pki/server.key
+        member list | grep -c 'started'
+      delegate_to: "{{ groups['k8s_etcd'][0] }}"
+      register: etcd_ext_members_count
+      when: groups['k8s_etcd'] is defined and groups['k8s_etcd'] | length > 0
+      failed_when: etcd_ext_members_count.stdout != "3"
+      changed_when: false
+
+    - name: 2b. Validar o Quórum do etcd stacked (3 membros ativos)
+      ansible.builtin.shell: >
+        kubectl exec -n kube-system $(kubectl get pods -n kube-system -l component=etcd --kubeconfig={{ kubeconfig_path }} --no-headers | head -n1 | awk '{print $1}')
+        --kubeconfig={{ kubeconfig_path }} --
+        etcdctl --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key
+        member list | grep -c 'started'
+      register: etcd_stacked_members_count
+      when: groups['k8s_etcd'] is not defined or groups['k8s_etcd'] | length == 0
+      failed_when: etcd_stacked_members_count.stdout != "3"
       changed_when: false
 
     - name: 3. Validar se a StorageClass nfs-client está configurada
@@ -28,8 +46,7 @@
 
     - name: 4. Validar se o ClusterIssuer do Cert-Manager está Ready
       ansible.builtin.command: >
-        kubectl get clusterissuer internal-ca-issuer
-        -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+        kubectl get clusterissuer internal-ca-issuer --kubeconfig={{ kubeconfig_path }} -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
       register: cluster_issuer_status
       until: cluster_issuer_status.stdout == "True"
       retries: 6

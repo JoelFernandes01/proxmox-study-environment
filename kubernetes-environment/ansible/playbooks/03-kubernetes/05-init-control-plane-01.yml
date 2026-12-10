@@ -1,5 +1,5 @@
 ---
-- name: 05 - Inicializa Control Plane Principal (k8s-control-plane-01) v1.37
+- name: "05 - Inicializa Control Plane Principal (k8s-control-plane-01) com ETCD Externo"
   hosts: k8s-control-plane-01
   become: yes
   vars:
@@ -8,27 +8,46 @@
     pod_network_cidr: "192.168.0.0/16"
     ansible_user_name: "connect"
     kubernetes_version: "v1.37.0"
-
   tasks:
-    - name: Executar limpeza preventiva do Kubeadm e etcd
+    - name: Executar limpeza preventiva do Kubeadm
       ansible.builtin.command:
         cmd: kubeadm reset -f
       failed_when: false
 
-    - name: Inicializar o cluster Kubernetes v1.37 com Kubeadm
-      ansible.builtin.command: >
-        kubeadm init
-        --kubernetes-version="{{ kubernetes_version }}"
-        --control-plane-endpoint="{{ control_plane_endpoint }}"
-        --apiserver-cert-extra-sans="k8s-api.nverse.local,{{ vip_ip }}"
-        --upload-certs
-        --pod-network-cidr="{{ pod_network_cidr }}"
+    - name: Gerar arquivo declarativo /tmp/kubeadm-config.yaml com etcd externo
+      ansible.builtin.copy:
+        dest: /tmp/kubeadm-config.yaml
+        mode: "0600"
+        content: |
+          apiVersion: kubeadm.k8s.io/v1beta4
+          kind: ClusterConfiguration
+          kubernetesVersion: "{{ kubernetes_version }}"
+          controlPlaneEndpoint: "{{ control_plane_endpoint }}"
+          networking:
+            podSubnet: "{{ pod_network_cidr }}"
+          apiServer:
+            certSANs:
+              - "k8s-api.nverse.local"
+              - "{{ vip_ip }}"
+          etcd:
+            external:
+              endpoints:
+          {% for host in groups['k8s_etcd'] %}
+                - "https://{{ hostvars[host]['ansible_host'] }}:2379"
+          {% endfor %}
+              caFile: "/etc/etcd-client-pki/ca.crt"
+              certFile: "/etc/etcd-client-pki/apiserver-etcd-client.crt"
+              keyFile: "/etc/etcd-client-pki/apiserver-etcd-client.key"
+
+    - name: Inicializar o cluster Kubernetes com Kubeadm usando ETCD Externo
+      ansible.builtin.command:
+        cmd: kubeadm init --config /tmp/kubeadm-config.yaml --upload-certs
 
     - name: Criar diretorio .kube para o usuario root e connect
       ansible.builtin.file:
         path: "{{ item }}"
         state: directory
-        mode: '0755'
+        mode: "0755"
       loop:
         - /root/.kube
         - "/home/{{ ansible_user_name }}/.kube"
@@ -38,7 +57,7 @@
         src: /etc/kubernetes/admin.conf
         dest: "{{ item }}/config"
         remote_src: true
-        mode: '0600'
+        mode: "0600"
       loop:
         - /root/.kube
         - "/home/{{ ansible_user_name }}/.kube"

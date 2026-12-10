@@ -5,7 +5,7 @@
   gather_facts: false
   tasks:
     - name: Gerar certificate-key para control-plane
-      ansible.builtin.command: kubeadm init phase upload-certs --upload-certs
+      ansible.builtin.command: kubeadm init phase upload-certs --upload-certs --config /tmp/kubeadm-config.yaml
       register: cert_output
 
     - name: Gerar join command basico

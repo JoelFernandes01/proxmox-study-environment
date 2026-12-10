@@ -3,9 +3,20 @@
   hosts: k8s-nfs-01
   become: true
   tasks:
+    - name: Verificar se o UFW está instalado
+      ansible.builtin.stat:
+        path: /usr/sbin/ufw
+      register: ufw_bin
+
     - name: Desativar UFW no servidor NFS
       community.general.ufw:
         state: disabled
+      when: ufw_bin.stat.exists
+
+    - name: Verificar se o iptables está instalado
+      ansible.builtin.stat:
+        path: /usr/sbin/iptables
+      register: iptables_bin
 
     - name: Definir politicas padrao do iptables para ACCEPT e limpar regras
       ansible.builtin.shell: |
@@ -14,6 +25,7 @@
         iptables -P OUTPUT ACCEPT
         iptables -F && iptables -X && iptables -t nat -F && iptables -t nat -X
       changed_when: false
+      when: iptables_bin.stat.exists
 
     - name: Instalar o servidor NFS, cliente e rpcbind
       ansible.builtin.apt:
