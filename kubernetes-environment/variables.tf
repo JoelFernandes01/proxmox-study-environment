@@ -5,6 +5,7 @@
 # =========================================================================
 # Credenciais Proxmox
 # =========================================================================
+
 variable "proxmox_api_url" {
   type        = string
   description = "URL da API do Proxmox"
@@ -25,6 +26,7 @@ variable "proxmox_api_token_secret" {
 # =========================================================================
 # Node e Template
 # =========================================================================
+
 variable "target_node" {
   type        = string
   description = "Nome do nó do Proxmox"
@@ -33,13 +35,14 @@ variable "target_node" {
 
 variable "template_vm_id" {
   type        = string
-  description = "ID do template (ex: 8000)"
-  default     = "8000"
+  description = "ID do template (ex: 8200 - debian-server-12-template)"
+  default     = "8200"
 }
 
 # =========================================================================
 # HAProxy
 # =========================================================================
+
 variable "k8s_haproxy" {
   type        = list(string)
   description = "Lista de nomes dos HAProxy"
@@ -61,6 +64,7 @@ variable "k8s_haproxy_vm_id_start" {
 # =========================================================================
 # Control Planes
 # =========================================================================
+
 variable "k8s_control_planes" {
   type        = list(string)
   description = "Lista de nomes dos Control Planes"
@@ -82,6 +86,7 @@ variable "k8s_cp_vm_id_start" {
 # =========================================================================
 # Workers
 # =========================================================================
+
 variable "k8s_workers" {
   type        = list(string)
   description = "Lista de nomes dos Workers"
@@ -101,8 +106,31 @@ variable "k8s_workers_vm_id_start" {
 }
 
 # =========================================================================
+# Etcd
+# =========================================================================
+
+variable "k8s_etcd" {
+  type        = list(string)
+  description = "Lista de nomes dos nós Etcd"
+  default     = ["k8s-etcd-01", "k8s-etcd-02", "k8s-etcd-03"]
+}
+
+variable "k8s_etcd_ip_start" {
+  type        = number
+  description = "IP inicial dos nós Etcd (10.0.39.X)"
+  default     = 71
+}
+
+variable "k8s_etcd_vm_id_start" {
+  type        = number
+  description = "VM ID inicial dos nós Etcd"
+  default     = 9409
+}
+
+# =========================================================================
 # VM Config
 # =========================================================================
+
 variable "vm_cores" {
   type        = string
   description = "vCPUs por VM"
@@ -130,6 +158,7 @@ variable "vm_disk_size" {
 # =========================================================================
 # Rede
 # =========================================================================
+
 variable "vm_network_cidr" {
   type        = string
   description = "CIDR da rede"
@@ -151,6 +180,7 @@ variable "vm_bridge" {
 # =========================================================================
 # SSH
 # =========================================================================
+
 variable "vm_user" {
   type        = string
   description = "Usuário SSH"
