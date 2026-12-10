@@ -1,12 +1,11 @@
 # =========================================================================
-# Kubernetes — Main
+# Kubernetes — Main (Branch prod - Multi-OS)
 # =========================================================================
-# - 2 HAProxy (load balancer)
-# - 3 Control Planes (kubeadm)
-# - 3 Workers (kubeadm)
-# - 3 Etcd (dedicado)
-# - 1 NFS Server
-# - 1 Template (8200 - Debian 12)
+# - 2 HAProxy (load balancer)       -> template_vm_id_haproxy (8200 / 8000)
+# - 3 Control Planes (kubeadm)      -> template_vm_id_cp (8000 - Ubuntu 26)
+# - 3 Workers (kubeadm)             -> template_vm_id_workers (8300 - Oracle Linux 9)
+# - 3 Etcd (dedicado)               -> template_vm_id_etcd (8200 - Debian 12)
+# - 1 NFS Server                    -> template_vm_id_nfs (8200 / 8000)
 # - Storage LVM-Thin (linked clone)
 # =========================================================================
 
@@ -15,49 +14,65 @@
 # =========================================================================
 
 locals {
+  os_tag_by_template = {
+    "8000" = "ubuntu-26"
+    "8200" = "debian-12"
+    "8300" = "oracle-linux-9"
+  }
+
   # HAProxy
   k8s_haproxy = {
     for idx, name in var.k8s_haproxy : name => {
-      vm_id = var.k8s_haproxy_vm_id_start + idx
-      ip    = "${cidrhost(var.vm_network_cidr, var.k8s_haproxy_ip_start + idx)}/24"
-      role  = "haproxy"
+      vm_id          = var.k8s_haproxy_vm_id_start + idx
+      ip             = "${cidrhost(var.vm_network_cidr, var.k8s_haproxy_ip_start + idx)}/24"
+      role           = "haproxy"
+      template_vm_id = tonumber(var.template_vm_id_haproxy)
+      os_tag         = lookup(local.os_tag_by_template, var.template_vm_id_haproxy, "custom-${var.template_vm_id_haproxy}")
     }
   }
 
   # Control Planes
   k8s_control_planes = {
     for idx, name in var.k8s_control_planes : name => {
-      vm_id = var.k8s_cp_vm_id_start + idx
-      ip    = "${cidrhost(var.vm_network_cidr, var.k8s_cp_ip_start + idx)}/24"
-      role  = "control-plane"
+      vm_id          = var.k8s_cp_vm_id_start + idx
+      ip             = "${cidrhost(var.vm_network_cidr, var.k8s_cp_ip_start + idx)}/24"
+      role           = "control-plane"
+      template_vm_id = tonumber(var.template_vm_id_cp)
+      os_tag         = lookup(local.os_tag_by_template, var.template_vm_id_cp, "custom-${var.template_vm_id_cp}")
     }
   }
 
   # Workers
   k8s_workers = {
     for idx, name in var.k8s_workers : name => {
-      vm_id = var.k8s_workers_vm_id_start + idx
-      ip    = "${cidrhost(var.vm_network_cidr, var.k8s_workers_ip_start + idx)}/24"
-      role  = "worker"
+      vm_id          = var.k8s_workers_vm_id_start + idx
+      ip             = "${cidrhost(var.vm_network_cidr, var.k8s_workers_ip_start + idx)}/24"
+      role           = "worker"
+      template_vm_id = tonumber(var.template_vm_id_workers)
+      os_tag         = lookup(local.os_tag_by_template, var.template_vm_id_workers, "custom-${var.template_vm_id_workers}")
     }
   }
 
   # Etcd (dedicado)
   k8s_etcd = {
     for idx, name in var.k8s_etcd : name => {
-      vm_id = var.k8s_etcd_vm_id_start + idx
-      ip    = "${cidrhost(var.vm_network_cidr, var.k8s_etcd_ip_start + idx)}/24"
-      role  = "etcd"
+      vm_id          = var.k8s_etcd_vm_id_start + idx
+      ip             = "${cidrhost(var.vm_network_cidr, var.k8s_etcd_ip_start + idx)}/24"
+      role           = "etcd"
+      template_vm_id = tonumber(var.template_vm_id_etcd)
+      os_tag         = lookup(local.os_tag_by_template, var.template_vm_id_etcd, "custom-${var.template_vm_id_etcd}")
     }
   }
 
   # Storage Server NFS
   k8s_nfs = {
     "k8s-nfs-01" = {
-      vm_id     = 9408
-      ip        = "10.0.39.70/24"
-      role      = "nfs"
-      disk_size = 100
+      vm_id          = 9408
+      ip             = "10.0.39.70/24"
+      role           = "nfs"
+      disk_size      = 100
+      template_vm_id = tonumber(var.template_vm_id_nfs)
+      os_tag         = lookup(local.os_tag_by_template, var.template_vm_id_nfs, "custom-${var.template_vm_id_nfs}")
     }
   }
 
@@ -79,8 +94,8 @@ resource "proxmox_virtual_environment_vm" "k8s" {
   for_each = local.k8s_nodes
 
   name        = each.key
-  description = "VM ${each.value.role} do cluster Kubernetes"
-  tags        = ["terraform", "debian-12", "kubernetes", each.value.role, "ansible"]
+  description = "VM ${each.value.role} do cluster Kubernetes (${each.value.os_tag})"
+  tags        = ["terraform", each.value.os_tag, "kubernetes", each.value.role, "ansible"]
   node_name   = var.target_node
   vm_id       = each.value.vm_id
 
@@ -114,9 +129,9 @@ resource "proxmox_virtual_environment_vm" "k8s" {
 
   scsi_hardware = "virtio-scsi-single"
 
-  # Clone do template (linked)
+  # Clone do template (linked) por papel/grupo
   clone {
-    vm_id = tonumber(var.template_vm_id)
+    vm_id = each.value.template_vm_id
     full  = false
   }
 
@@ -229,9 +244,11 @@ output "k8s_nodes_summary" {
   description = "Resumo de todos os nós"
   value = {
     for name, node in local.k8s_nodes : name => {
-      vm_id = node.vm_id
-      ip    = node.ip
-      role  = node.role
+      vm_id          = node.vm_id
+      ip             = node.ip
+      role           = node.role
+      template_vm_id = node.template_vm_id
+      os_tag         = node.os_tag
     }
   }
 }

@@ -1,5 +1,5 @@
 # =========================================================================
-# Kubernetes — Variables
+# Kubernetes — Variables (Branch prod - Multi-OS)
 # =========================================================================
 
 # =========================================================================
@@ -24,7 +24,7 @@ variable "proxmox_api_token_secret" {
 }
 
 # =========================================================================
-# Node e Template
+# Node e Templates por Papel (Multi-OS)
 # =========================================================================
 
 variable "target_node" {
@@ -33,9 +33,33 @@ variable "target_node" {
   default     = "des"
 }
 
-variable "template_vm_id" {
+variable "template_vm_id_cp" {
   type        = string
-  description = "ID do template (ex: 8200 - debian-server-12-template)"
+  description = "ID do template para Control Planes (8000 - ubuntu-server-26-template)"
+  default     = "8000"
+}
+
+variable "template_vm_id_etcd" {
+  type        = string
+  description = "ID do template para Etcd externo (8200 - debian-server-12-template)"
+  default     = "8200"
+}
+
+variable "template_vm_id_workers" {
+  type        = string
+  description = "ID do template para Workers (8300 - oracle-linux-9-template)"
+  default     = "8300"
+}
+
+variable "template_vm_id_haproxy" {
+  type        = string
+  description = "ID do template para HAProxy (8200 - debian-server-12-template ou 8000)"
+  default     = "8200"
+}
+
+variable "template_vm_id_nfs" {
+  type        = string
+  description = "ID do template para NFS Server (8200 - debian-server-12-template ou 8000)"
   default     = "8200"
 }
 

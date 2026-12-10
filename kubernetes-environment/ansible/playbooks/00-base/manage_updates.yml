@@ -1,0 +1,129 @@
+---
+# ==============================================================================
+# GERENCIAMENTO UNIFICADO DE UPDATES E PATCHES (DEBIAN / UBUNTU / ORACLE LINUX 9)
+# ==============================================================================
+# Uso:
+#   - Ciclo completo (check -> patch -> verify):
+#       ansible-playbook -i inventory.yml playbooks/00-base/manage_updates.yml
+#   - Apenas verificar atualizações disponíveis:
+#       ansible-playbook -i inventory.yml playbooks/00-base/manage_updates.yml --tags check
+#   - Apenas aplicar patches:
+#       ansible-playbook -i inventory.yml playbooks/00-base/manage_updates.yml --tags patch
+#   - Apenas verificar pendências e necessidade de reboot:
+#       ansible-playbook -i inventory.yml playbooks/00-base/manage_updates.yml --tags verify
+# ==============================================================================
+
+- name: Gerenciar Updates e Patches Linux (Multi-SO)
+  hosts: all
+  become: true
+  gather_facts: true
+  tasks:
+    # --------------------------------------------------------------------------
+    # ETAPA 1: CHECK (check_update)
+    # --------------------------------------------------------------------------
+    - name: "[CHECK] Atualizar cache do APT (Debian / Ubuntu)"
+      ansible.builtin.apt:
+        update_cache: true
+      when: ansible_facts['os_family'] == "Debian"
+      tags: [check]
+
+    - name: "[CHECK] Listar pacotes atualizáveis via APT (Debian / Ubuntu)"
+      ansible.builtin.command: apt list --upgradable
+      register: apt_updates
+      when: ansible_facts['os_family'] == "Debian"
+      changed_when: false
+      tags: [check]
+
+    - name: "[CHECK] Atualizar cache e listar pacotes via DNF (Oracle Linux / RedHat)"
+      ansible.builtin.command: dnf check-update --refresh
+      register: dnf_updates
+      when: ansible_facts['os_family'] == "RedHat"
+      changed_when: false
+      failed_when: dnf_updates.rc not in [0, 100]
+      tags: [check]
+
+    - name: "[CHECK] Exibir atualizações disponíveis"
+      ansible.builtin.debug:
+        msg: >-
+          {{
+            apt_updates.stdout_lines
+            if ansible_facts['os_family'] == 'Debian'
+            else (dnf_updates.stdout_lines | default(['Sistema atualizado']))
+          }}
+      tags: [check]
+
+    # --------------------------------------------------------------------------
+    # ETAPA 2: PATCH (patch_linux)
+    # --------------------------------------------------------------------------
+    - name: "[PATCH] Aplicar atualizações seguras via APT (Debian / Ubuntu)"
+      ansible.builtin.apt:
+        update_cache: true
+        upgrade: safe
+      when: ansible_facts['os_family'] == "Debian"
+      tags: [patch]
+
+    - name: "[PATCH] Garantir dnf-utils instalado (Oracle Linux / RedHat)"
+      ansible.builtin.dnf:
+        name: dnf-utils
+        state: present
+        update_cache: true
+      when: ansible_facts['os_family'] == "RedHat"
+      tags: [patch]
+
+    - name: "[PATCH] Aplicar atualizações dos pacotes instalados via DNF (Oracle Linux / RedHat)"
+      ansible.builtin.dnf:
+        name: "*"
+        state: latest
+      when: ansible_facts['os_family'] == "RedHat"
+      tags: [patch]
+
+    # --------------------------------------------------------------------------
+    # ETAPA 3: VERIFY (verify_patch)
+    # --------------------------------------------------------------------------
+    - name: "[VERIFY] Listar atualizações pendentes via APT (Debian / Ubuntu)"
+      ansible.builtin.command: apt list --upgradable
+      register: apt_remaining
+      when: ansible_facts['os_family'] == "Debian"
+      changed_when: false
+      tags: [verify]
+
+    - name: "[VERIFY] Verificar marcador de reboot (Debian / Ubuntu)"
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: apt_reboot_flag
+      when: ansible_facts['os_family'] == "Debian"
+      tags: [verify]
+
+    - name: "[VERIFY] Listar atualizações pendentes via DNF (Oracle Linux / RedHat)"
+      ansible.builtin.command: dnf check-update
+      register: dnf_remaining
+      when: ansible_facts['os_family'] == "RedHat"
+      changed_when: false
+      failed_when: dnf_remaining.rc not in [0, 100]
+      tags: [verify]
+
+    - name: "[VERIFY] Verificar necessidade de reboot via needs-restarting (Oracle Linux / RedHat)"
+      ansible.builtin.command: needs-restarting -r
+      register: dnf_reboot_check
+      when: ansible_facts['os_family'] == "RedHat"
+      changed_when: false
+      failed_when: false
+      tags: [verify]
+
+    - name: "[VERIFY] Exibir status final de patches e reboot"
+      ansible.builtin.debug:
+        msg:
+          - "OS: {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }} ({{ ansible_facts['os_family'] }})"
+          - >-
+            Pending updates: {{
+              (apt_remaining.stdout_lines[1:] | length)
+              if ansible_facts['os_family'] == 'Debian'
+              else ('Sim (verificar saída DNF)' if dnf_remaining.rc == 100 else '0')
+            }}
+          - >-
+            Reboot required: {{
+              apt_reboot_flag.stat.exists
+              if ansible_facts['os_family'] == 'Debian'
+              else (dnf_reboot_check.rc == 1)
+            }}
+      tags: [verify]

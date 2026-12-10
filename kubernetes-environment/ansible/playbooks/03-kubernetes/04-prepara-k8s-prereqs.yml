@@ -1,13 +1,15 @@
 ---
-- name: 04 - Prepara Prerequisitos do Kubernetes v1.37 em Todos os Nos
+- name: 04 - Prepara Prerequisitos do Kubernetes v1.37 em Todos os Nos (Multi-SO)
   hosts: k8s_control_planes:k8s_workers
-  become: yes
+  become: true
   vars:
     k8s_version_short: "1.37"
     crictl_version: "v1.30.0"
     containerd_socket: "unix:///run/containerd/containerd.sock"
-
   tasks:
+    # --------------------------------------------------------------------------
+    # 1. SWAP, Módulos de Kernel e Sysctl (Comum a todas as distros)
+    # --------------------------------------------------------------------------
     - name: Desativar SWAP temporariamente
       ansible.builtin.command: swapoff -a
       when: ansible_facts['swaptotal_mb'] | default(0) > 0
@@ -16,7 +18,7 @@
     - name: Desativar SWAP permanentemente no /etc/fstab
       ansible.builtin.replace:
         path: /etc/fstab
-        regexp: '^([^#].*\s+swap\s+.*)$'
+        regexp: '^([^#].*?\s+swap\s+.*)$'
         replace: '# \1'
 
     - name: Carregar modulos do kernel necessarios (overlay, br_netfilter)
@@ -25,7 +27,7 @@
         content: |
           overlay
           br_netfilter
-        mode: '0644'
+        mode: "0644"
 
     - name: Ativar modulos do kernel imediatamente
       community.general.modprobe:
@@ -39,10 +41,10 @@
       ansible.builtin.copy:
         dest: /etc/sysctl.d/k8s.conf
         content: |
-          net.bridge.bridge-nf-call-iptables = 1
+          net.bridge.bridge-nf-call-iptables  = 1
           net.bridge.bridge-nf-call-ip6tables = 1
-          net.ipv4.ip_forward = 1
-        mode: '0644'
+          net.ipv4.ip_forward                 = 1
+        mode: "0644"
       register: sysctl_conf
 
     - name: Aplicar parametros sysctl imediatamente
@@ -50,7 +52,10 @@
       when: sysctl_conf.changed
       changed_when: false
 
-    - name: Instalar pacotes base e dependencias
+    # --------------------------------------------------------------------------
+    # 2. Pacotes Base e Repositórios — Família Debian (Ubuntu / Debian)
+    # --------------------------------------------------------------------------
+    - name: "[Debian/Ubuntu] Instalar pacotes base e dependencias"
       ansible.builtin.apt:
         name:
           - apt-transport-https
@@ -61,39 +66,79 @@
           - tar
           - wget
         state: present
-        update_cache: yes
+        update_cache: true
+      when: ansible_facts['os_family'] == "Debian"
 
-    - name: Criar diretorio para chaves de repositorio APT (/etc/apt/keyrings)
+    - name: "[Debian/Ubuntu] Criar diretorio para chaves de repositorio APT (/etc/apt/keyrings)"
       ansible.builtin.file:
         path: /etc/apt/keyrings
         state: directory
-        mode: '0755'
+        mode: "0755"
+      when: ansible_facts['os_family'] == "Debian"
 
-    - name: Baixar chave GPG oficial do Kubernetes v1.37
+    - name: "[Debian/Ubuntu] Baixar chave GPG oficial do Kubernetes v1.37"
       ansible.builtin.get_url:
-        url: "https://pkgs.k8s.io/core:/stable:/v1.37/deb/Release.key"
+        url: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_version_short }}/deb/Release.key"
         dest: /tmp/k8s-release.key
-        mode: '0644'
-        force: yes
+        mode: "0644"
+        force: true
+      when: ansible_facts['os_family'] == "Debian"
 
-    - name: Converter chave GPG para formato dearmored
+    - name: "[Debian/Ubuntu] Converter chave GPG para formato dearmored"
       ansible.builtin.command: gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg /tmp/k8s-release.key
       args:
         creates: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+      when: ansible_facts['os_family'] == "Debian"
 
-    - name: Adicionar repositorio APT oficial do Kubernetes v1.37
+    - name: "[Debian/Ubuntu] Adicionar repositorio APT oficial do Kubernetes v1.37"
       ansible.builtin.apt_repository:
-        repo: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.37/deb/ /"
+        repo: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v{{ k8s_version_short }}/deb/ /"
         state: present
         filename: kubernetes
-        update_cache: yes
+        update_cache: true
+      when: ansible_facts['os_family'] == "Debian"
 
+    # --------------------------------------------------------------------------
+    # 3. Pacotes Base e Repositórios — Família RedHat (Oracle Linux 9)
+    # --------------------------------------------------------------------------
+    - name: "[Oracle Linux 9] Instalar dependencias base de rede e utilitarios"
+      ansible.builtin.dnf:
+        name:
+          - ca-certificates
+          - conntrack-tools
+          - iproute-tc
+          - socat
+          - tar
+          - wget
+        state: present
+      when: ansible_facts['os_family'] == "RedHat"
+
+    - name: "[Oracle Linux 9] Adicionar repositorio Docker CE para instalar containerd.io"
+      ansible.builtin.get_url:
+        url: "https://download.docker.com/linux/centos/docker-ce.repo"
+        dest: /etc/yum.repos.d/docker-ce.repo
+        mode: "0644"
+      when: ansible_facts['os_family'] == "RedHat"
+
+    - name: "[Oracle Linux 9] Adicionar repositorio oficial do Kubernetes v1.37"
+      ansible.builtin.yum_repository:
+        name: kubernetes
+        description: "Kubernetes v{{ k8s_version_short }}"
+        baseurl: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_version_short }}/rpm/"
+        enabled: true
+        gpgcheck: true
+        gpgkey: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_version_short }}/rpm/repodata/repomd.xml.key"
+      when: ansible_facts['os_family'] == "RedHat"
+
+    # --------------------------------------------------------------------------
+    # 4. Ferramenta crictl (Comum a todas as distros)
+    # --------------------------------------------------------------------------
     - name: Baixar e instalar a ferramenta crictl em /usr/local/bin
       ansible.builtin.unarchive:
         src: "https://github.com/kubernetes-sigs/cri-tools/releases/download/{{ crictl_version }}/crictl-{{ crictl_version }}-linux-amd64.tar.gz"
         dest: /usr/local/bin
-        remote_src: yes
-        mode: '0755'
+        remote_src: true
+        mode: "0755"
 
     - name: Criar arquivo de configuracao /etc/crictl.yaml
       ansible.builtin.copy:
@@ -103,48 +148,74 @@
           image-endpoint: {{ containerd_socket }}
           timeout: 10
           debug: false
-        mode: '0644'
+        mode: "0644"
 
-    - name: Desbloquear trava (unhold) de pacotes anteriores do Kubernetes
+    # --------------------------------------------------------------------------
+    # 5. Instalação do containerd + Kubernetes v1.37
+    # --------------------------------------------------------------------------
+    - name: "[Debian/Ubuntu] Desbloquear trava (unhold) de pacotes anteriores do Kubernetes"
       ansible.builtin.command: apt-mark unhold kubelet kubeadm kubectl
       register: unhold_k8s
       changed_when: false
       failed_when: false
+      when: ansible_facts['os_family'] == "Debian"
 
-    - name: Instalar containerd e pacotes do Kubernetes v1.37
+    - name: "[Debian/Ubuntu] Instalar containerd e pacotes do Kubernetes v1.37"
       ansible.builtin.apt:
         name:
           - containerd
-          - kubelet=1.37.*
-          - kubeadm=1.37.*
-          - kubectl=1.37.*
+          - "kubelet={{ k8s_version_short }}.*"
+          - "kubeadm={{ k8s_version_short }}.*"
+          - "kubectl={{ k8s_version_short }}.*"
         state: present
-        update_cache: yes
-        allow_downgrade: yes
+        update_cache: true
+        allow_downgrade: true
+      when: ansible_facts['os_family'] == "Debian"
 
-    - name: Aplicar trava (hold) nos pacotes v1.37 do Kubernetes
+    - name: "[Debian/Ubuntu] Aplicar trava (hold) nos pacotes v1.37 do Kubernetes"
       ansible.builtin.command: apt-mark hold kubelet kubeadm kubectl
       register: hold_k8s
       changed_when: false
+      when: ansible_facts['os_family'] == "Debian"
 
+    - name: "[Oracle Linux 9] Instalar containerd.io e pacotes do Kubernetes v1.37"
+      ansible.builtin.dnf:
+        name:
+          - containerd.io
+          - "kubelet-{{ k8s_version_short }}.*"
+          - "kubeadm-{{ k8s_version_short }}.*"
+          - "kubectl-{{ k8s_version_short }}.*"
+        state: present
+        update_cache: true
+      when: ansible_facts['os_family'] == "RedHat"
+
+    # --------------------------------------------------------------------------
+    # 6. Configuração do containerd (SystemdCgroup = true) e Serviços
+    # --------------------------------------------------------------------------
     - name: Garante diretorio de configuracao do containerd
       ansible.builtin.file:
         path: /etc/containerd
         state: directory
+        mode: "0755"
+
+    - name: Verificar se containerd ja esta configurado com SystemdCgroup = true
+      ansible.builtin.command: grep -q "SystemdCgroup = true" /etc/containerd/config.toml
+      register: containerd_cgroup_check
+      changed_when: false
+      failed_when: false
 
     - name: Gerar configuracao padrao do containerd com SystemdCgroup = true
       ansible.builtin.shell: |
         containerd config default | sed 's/SystemdCgroup = false/SystemdCgroup = true/g' > /etc/containerd/config.toml
-      args:
-        creates: /etc/containerd/config.toml
+      when: containerd_cgroup_check.rc != 0
 
     - name: Reiniciar e habilitar o servico containerd
       ansible.builtin.systemd:
         name: containerd
         state: restarted
-        enabled: yes
+        enabled: true
 
     - name: Habilitar o servico kubelet
       ansible.builtin.systemd:
         name: kubelet
-        enabled: yes
+        enabled: true

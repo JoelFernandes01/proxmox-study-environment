@@ -1,5 +1,5 @@
 # =========================================================================
-# Kubernetes — Terraform Variables
+# Kubernetes — Terraform Variables (Branch prod - Multi-OS)
 # =========================================================================
 
 # =========================================================================
@@ -10,10 +10,14 @@ proxmox_api_token_id     = "terraform-prov-des@pve!terraform-token"
 proxmox_api_token_secret = "d2b08444-4c81-4314-9d74-420efadfecca"
 
 # =========================================================================
-# Node e Template
+# Node e Templates (Multi-OS)
 # =========================================================================
-target_node    = "des"
-template_vm_id = 8200 # debian-server-12-template
+target_node            = "des"
+template_vm_id_cp      = "8000" # ubuntu-server-26-template (Control Planes)
+template_vm_id_etcd    = "8200" # debian-server-12-template (ETCD Externo)
+template_vm_id_workers = "8300" # oracle-linux-9-template (Workers)
+template_vm_id_haproxy = "8200" # debian-server-12-template (ajuste para 8000 se preferir Ubuntu)
+template_vm_id_nfs     = "8200" # debian-server-12-template (ajuste para 8000 se preferir Ubuntu)
 
 # =========================================================================
 # HAProxy

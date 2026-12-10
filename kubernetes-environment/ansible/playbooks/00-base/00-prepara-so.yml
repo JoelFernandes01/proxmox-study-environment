@@ -1,42 +1,82 @@
 ---
-- name: 00 - Preparacao Base do Sistema Operacional Ubuntu para Kubernetes
+# ==============================================================================
+# 00 - PREPARAÇÃO BASE MULTI-SO (UBUNTU, DEBIAN E ORACLE LINUX 9) PARA KUBERNETES
+# ==============================================================================
+
+- name: 00 - Preparação Base do Sistema Operacional para Kubernetes (Multi-SO)
   hosts: all
   become: true
   tasks:
+    # --------------------------------------------------------------------------
+    # 1. SWAP, Módulos de Kernel e Sysctl (Comum a todas as distros)
+    # --------------------------------------------------------------------------
     - name: Desativar SWAP temporariamente
-      ansible.builtin.shell: swapoff -a
+      ansible.builtin.command: swapoff -a
+      changed_when: false
       failed_when: false
 
-    - name: Remover SWAP permanentemente do fstab
+    - name: Remover SWAP permanentemente do /etc/fstab
       ansible.builtin.replace:
         path: /etc/fstab
-        regexp: '^([^#].*?\s+swap\s+sw\s+.*)$'
+        regexp: '^([^#].*?\s+swap\s+.*)$'
         replace: '# \1'
 
-    - name: Carregar modulos do kernel (overlay e br_netfilter)
+    - name: Carregar módulos do kernel (overlay e br_netfilter)
       ansible.builtin.copy:
         dest: /etc/modules-load.d/k8s.conf
+        mode: "0644"
         content: |
           overlay
           br_netfilter
 
-    - name: Modprobe overlay e br_netfilter
+    - name: Aplicar modprobe overlay e br_netfilter
       ansible.builtin.shell: |
         modprobe overlay
         modprobe br_netfilter
+      changed_when: false
 
-    - name: Configurar parametros do sysctl para Kubernetes
+    - name: Configurar parâmetros do sysctl para Kubernetes
       ansible.builtin.copy:
         dest: /etc/sysctl.d/k8s.conf
+        mode: "0644"
         content: |
           net.bridge.bridge-nf-call-iptables  = 1
           net.bridge.bridge-nf-call-ip6tables = 1
           net.ipv4.ip_forward                 = 1
 
-    - name: Aplicar sysctl
-      ansible.builtin.shell: sysctl --system
+    - name: Aplicar parâmetros sysctl
+      ansible.builtin.command: sysctl --system
+      changed_when: false
 
-    - name: Instalar pacotes essenciais e o shell Fish
+    # --------------------------------------------------------------------------
+    # 2. Ajustes específicos Oracle Linux 9 / RedHat (SELinux e Firewalld)
+    # --------------------------------------------------------------------------
+    - name: Colocar SELinux em modo Permissive em runtime (Oracle Linux / RedHat)
+      ansible.builtin.command: setenforce 0
+      when: ansible_facts['os_family'] == "RedHat"
+      changed_when: false
+      failed_when: false
+
+    - name: Configurar SELinux como permissive no /etc/selinux/config (RedHat)
+      ansible.builtin.replace:
+        path: /etc/selinux/config
+        regexp: '^SELINUX=enforcing'
+        replace: 'SELINUX=permissive'
+      when: ansible_facts['os_family'] == "RedHat"
+      failed_when: false
+
+    - name: Parar e desabilitar firewalld (Oracle Linux / RedHat)
+      ansible.builtin.systemd:
+        name: firewalld
+        state: stopped
+        enabled: false
+      when: ansible_facts['os_family'] == "RedHat"
+      failed_when: false
+
+    # --------------------------------------------------------------------------
+    # 3. Instalação de Pacotes Essenciais por Família de SO
+    # --------------------------------------------------------------------------
+    - name: Instalar pacotes essenciais e Fish Shell (Debian / Ubuntu)
       ansible.builtin.apt:
         name:
           - curl
@@ -48,24 +88,55 @@
           - nfs-common
         state: present
         update_cache: true
+      when: ansible_facts['os_family'] == "Debian"
 
-    - name: Definir Fish como shell padrao para os usuarios
+    - name: Instalar pacotes essenciais e repositório EPEL (Oracle Linux 9 / RedHat)
+      ansible.builtin.dnf:
+        name:
+          - curl
+          - ca-certificates
+          - gnupg2
+          - nfs-utils
+          - oracle-epel-release-el9
+        state: present
+        update_cache: true
+      when: ansible_facts['os_family'] == "RedHat"
+
+    - name: Instalar Fish Shell via EPEL (Oracle Linux 9 / RedHat)
+      ansible.builtin.dnf:
+        name: fish
+        state: present
+      when: ansible_facts['os_family'] == "RedHat"
+      failed_when: false
+
+    # --------------------------------------------------------------------------
+    # 4. Configuração do Fish Shell e Resolução Local
+    # --------------------------------------------------------------------------
+    - name: Verificar se /usr/bin/fish está instalado
+      ansible.builtin.stat:
+        path: /usr/bin/fish
+      register: fish_bin
+
+    - name: Definir Fish como shell padrão para os usuários
       ansible.builtin.user:
         name: "{{ item }}"
         shell: /usr/bin/fish
       loop:
         - "{{ ansible_user | default('connect') }}"
         - root
+      when: fish_bin.stat.exists
 
-    - name: Garantir resolucao local do k8s-api no /etc/hosts em todas as VMs
-      ansible.builtin.lineinfile:
-        path: /etc/hosts
-        line: "10.0.39.50 k8s-api.nverse.local k8s-api"
-        state: present
+    - name: Garantir diretório /etc/fish
+      ansible.builtin.file:
+        path: /etc/fish
+        state: directory
+        mode: "0755"
+      when: fish_bin.stat.exists
 
     - name: Configurar autocomplete do kubectl e helm no Fish Shell (global)
       ansible.builtin.copy:
         dest: /etc/fish/config.fish
+        mode: "0644"
         content: |
           if status is-interactive
               # Autocomplete kubectl e helm
@@ -76,3 +147,10 @@
                   helm completion fish | source
               end
           end
+      when: fish_bin.stat.exists
+
+    - name: Garantir resolução local do k8s-api no /etc/hosts em todas as VMs
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        line: "10.0.39.50 k8s-api.nverse.local k8s-api"
+        state: present

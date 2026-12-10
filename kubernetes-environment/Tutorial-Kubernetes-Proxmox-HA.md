@@ -1,584 +1,159 @@
-# Guia Definitivo: Cluster Kubernetes HA Multi-Node do Zero no Proxmox VE
+# Tutorial: Cluster Kubernetes HA no Proxmox VE com ETCD Externo e Arquitetura Multi-SO
 
-Este tutorial fornece um passo a passo completo para arquitetar, provisionar e automatizar um cluster Kubernetes de Alta Disponibilidade (HA) multinó sobre o hipervisor Proxmox VE. A solução utiliza Infraestrutura como Código (IaC) com Terraform, Gestão de Configuração e Orquestração declarativa com Ansible e Ansible Semaphore, além do ecossistema completo de rede, armazenamento e segurança com MetalLB, Traefik Ingress Controller, Cert-Manager e NFS.
-
----
-
-## 1. Arquitetura da Infraestrutura e Topologia de Rede
-
-O cluster foi projetado para garantir resiliência contra falhas de hardware e isolamento de responsabilidades. O ponto de entrada da API do Kubernetes (`kube-apiserver`) é protegido por um IP Virtual (VIP) gerenciado por Keepalived e HAProxy, distribuindo as requisições na porta `6443` entre os nós do plano de controle.
-
-### Mapeamento de IPs, Hosts e Funções
-
-Toda a infraestrutura está alocada na sub-rede `10.0.39.0/24`.
-
-| Hostname | Endereço IP | Papel / Função | Especificação Recomendada | Sistema Operacional |
-| :--- | :--- | :--- | :--- | :--- |
-| `k8s-haproxy-01` | `10.0.39.41` | Load Balancer Master (Keepalived + HAProxy) | 2 vCPU, 2 GB RAM, 20 GB Disk | Ubuntu 22.04 LTS |
-| `k8s-haproxy-02` | `10.0.39.42` | Load Balancer Backup (Keepalived + HAProxy) | 2 vCPU, 2 GB RAM, 20 GB Disk | Ubuntu 22.04 LTS |
-| `VIP (Virtual IP)` | `10.0.39.50` | IP Virtual Flutuante da API (Porta 6443) | Failover VRRP automático | Keepalived VRRP |
-| `k8s-control-plane-01` | `10.0.39.51` | Control Plane 01 (Bootstrap / Kubeadm Init) | 2 vCPU, 4 GB RAM, 30 GB Disk | Ubuntu 22.04 LTS |
-| `k8s-control-plane-02` | `10.0.39.52` | Control Plane 02 (Control Plane Secundário) | 2 vCPU, 4 GB RAM, 30 GB Disk | Ubuntu 22.04 LTS |
-| `k8s-control-plane-03` | `10.0.39.53` | Control Plane 03 (Control Plane Secundário) | 2 vCPU, 4 GB RAM, 30 GB Disk | Ubuntu 22.04 LTS |
-| `k8s-worker-01` | `10.0.39.61` | Worker Node 01 | 4 vCPU, 8 GB RAM, 50 GB Disk | Ubuntu 22.04 LTS |
-| `k8s-worker-02` | `10.0.39.62` | Worker Node 02 | 4 vCPU, 8 GB RAM, 50 GB Disk | Ubuntu 22.04 LTS |
-| `k8s-worker-03` | `10.0.39.63` | Worker Node 03 | 4 vCPU, 8 GB RAM, 50 GB Disk | Ubuntu 22.04 LTS |
-| `nfs-server` | `10.0.39.30` | Servidor de Storage NFS Compartilhado | 2 vCPU, 4 GB RAM, 100 GB Disk | Ubuntu 22.04 LTS |
-| `MetalLB Pool` | `10.0.39.200 - 10.0.39.250` | Pool de IPs estáticos para Ingress / LoadBalancer | Alocação Layer 2 dinâmica | Kubernetes CRD |
+Este guia documenta a arquitetura, o provisionamento automatizado com **Terraform** e a orquestração com **Ansible** de um cluster **Kubernetes de Alta Disponibilidade (HA)** no **Proxmox VE**, utilizando **ETCD externo dedicado** e **três distribuições Linux distintas** na mesma topologia (branch `prod`).
 
 ---
 
-## 2. Preparação dos Templates e Provisionamento (Proxmox + Terraform)
+## 1. Evolução das Branches e Arquitetura
 
-### Passo 1: Template Ubuntu 22.04 com Cloud-Init
-No terminal do Proxmox VE, execute o script para baixar a imagem cloud oficial e convertê-la em um Template reutilizável (ID 9000):
+O projeto evoluiu em três estágios isolados por branches no Git para manter cada marco reprodutível:
 
-```bash
-# Baixar imagem oficial Ubuntu Cloud 22.04 LTS
-wget ubuntu-22.04-server-cloudimg-amd64.img
-
-# Criar a VM base no Proxmox
-qm create 9000 --name "ubuntu-2204-cloudinit-template" --memory 2048 --cores 2 --net0 virtio,bridge=vmbr0
-
-# Importar o disco para o storage local-lvm
-qm importdisk 9000 ubuntu-22.04-server-cloudimg-amd64.img local-lvm
-
-# Atribuir o disco e o drive de Cloud-Init
-qm set 9000 --scsihw virtio-scsi-pci --scsi0 local-lvm:vm-9000-disk-0
-qm set 9000 --ide2 local-lvm:cloudinit
-qm set 9000 --boot c --bootdisk scsi0
-qm set 9000 --serial0 socket --vga serial0
-
-# Converter a VM em Template
-qm template 9000
-```
-
-### Passo 2: Estrutura do Inventário Ansible (`inventories/production.ini`)
-
-```ini
-[all:vars]
-ansible_user=ubuntu
-ansible_python_interpreter=/usr/bin/python3
-
-[loadbalancers]
-k8s-haproxy-01 ansible_host=10.0.39.41
-k8s-haproxy-02 ansible_host=10.0.39.42
-
-[nfs_servers]
-nfs-server ansible_host=10.0.39.30
-
-[k8s_control_planes]
-k8s-control-plane-01 ansible_host=10.0.39.51
-k8s-control-plane-02 ansible_host=10.0.39.52
-k8s-control-plane-03 ansible_host=10.0.39.53
-
-[k8s_workers]
-k8s-worker-01 ansible_host=10.0.39.61
-k8s-worker-02 ansible_host=10.0.39.62
-k8s-worker-03 ansible_host=10.0.39.63
-
-[k8s_cluster:children]
-k8s_control_planes
-k8s_workers
-```
-
----
-
-## 3. Estrutura de Diretórios do Repositório Git
-
-A organização por números sequenciais (`00` a `16`) garante a previsibilidade de execução tanto via CLI quanto no Ansible Semaphore.
-
-```text
-proxmox-study-environment/
-├── inventories/
-│   └── production.ini
-├── playbooks/
-│   ├── 00-base/
-│   │   └── 00-prepara-so.yml
-│   ├── 01-storage/
-│   │   └── 01-configura-nfs-server.yml
-│   ├── 02-loadbalancer/
-│   │   ├── 02-configura-keepalived.yml
-│   │   └── 03-configura-haproxy.yml
-│   ├── 03-kubernetes/
-│   │   ├── 04-prepara-k8s-prereqs.yml
-│   │   ├── 05-init-control-plane-01.yml
-│   │   ├── 06-gera-tokens-join.yml
-│   │   ├── 07-join-control-planes.yml
-│   │   ├── 08-join-workers.yml
-│   │   ├── 09-instala-cni-calico.yml
-│   │   ├── 10-instala-nfs-provisioner.yml
-│   │   ├── 11-instala-metrics-server.yml
-│   │   ├── 12-instala-metallb.yml
-│   │   ├── 13-instala-traefik-ingress.yml
-│   │   ├── 14-instala-cert-manager.yml
-│   │   ├── 15-configura-cluster-issuer-ca.yml
-│   │   └── 16-deploy-aplicacao-teste-https.yml
-│   └── 04-management/
-│       ├── ops-reboot-vms.yml
-│       ├── ops-shutdown-vms.yml
-│       └── ops-verifica-cluster.yml
-└── site.yml
-```
-
----
-
-## 4. Esteira de Playbooks Ansible (Etapa por Etapa)
-
-### Playbook Mestre (`site.yml`)
-
-```yaml
----
-# =========================================================================
-# Esteira Completa de Deploy do Cluster Kubernetes HA no Proxmox VE
-# =========================================================================
-
-- import_playbook: playbooks/00-base/00-prepara-so.yml
-- import_playbook: playbooks/01-storage/01-configura-nfs-server.yml
-- import_playbook: playbooks/02-loadbalancer/02-configura-keepalived.yml
-- import_playbook: playbooks/02-loadbalancer/03-configura-haproxy.yml
-- import_playbook: playbooks/03-kubernetes/04-prepara-k8s-prereqs.yml
-- import_playbook: playbooks/03-kubernetes/05-init-control-plane-01.yml
-- import_playbook: playbooks/03-kubernetes/06-gera-tokens-join.yml
-- import_playbook: playbooks/03-kubernetes/07-join-control-planes.yml
-- import_playbook: playbooks/03-kubernetes/08-join-workers.yml
-- import_playbook: playbooks/03-kubernetes/09-instala-cni-calico.yml
-- import_playbook: playbooks/03-kubernetes/10-instala-nfs-provisioner.yml
-- import_playbook: playbooks/03-kubernetes/11-instala-metrics-server.yml
-- import_playbook: playbooks/03-kubernetes/12-instala-metallb.yml
-- import_playbook: playbooks/03-kubernetes/13-instala-traefik-ingress.yml
-- import_playbook: playbooks/03-kubernetes/14-instala-cert-manager.yml
-- import_playbook: playbooks/03-kubernetes/15-configura-cluster-issuer-ca.yml
-- import_playbook: playbooks/03-kubernetes/16-deploy-aplicacao-teste-https.yml
-```
-
-### Playbook 00 — Preparação do Sistema Operacional (`00-prepara-so.yml`)
-Desabilita o Swap permanentemente, ajusta fstab e carrega os módulos de kernel necessários para contêineres (`overlay` e `br_netfilter`).
-
-```yaml
----
-- name: 00 - Preparacao do Sistema Operacional Base
-  hosts: all
-  become: yes
-  tasks:
-    - name: Desativar Swap em tempo de execucao
-      ansible.builtin.command: swapoff -a
-      when: ansible_swaptotal_mb > 0
-
-    - name: Remover entrada de Swap do fstab
-      ansible.builtin.replace:
-        path: /etc/fstab
-        regexp: '^([^#].*?\sswap\s+sw\s+.*)$'
-        replace: '# \1'
-
-    - name: Carregar modulos do Kernel
-      community.general.modprobe:
-        name: "{{ item }}"
-        state: present
-      loop:
-        - overlay
-        - br_netfilter
-
-    - name: Configurar parametros sysctl para Kubernetes
-      ansible.posix.sysctl:
-        name: "{{ item.name }}"
-        value: "{{ item.value }}"
-        state: present
-        reload: yes
-      loop:
-        - { name: 'net.bridge.bridge-nf-call-iptables', value: '1' }
-        - { name: 'net.bridge.bridge-nf-call-ip6tables', value: '1' }
-        - { name: 'net.ipv4.ip_forward', value: '1' }
-```
-
-### Playbook 05 — Inicialização do Cluster (`05-init-control-plane-01.yml`)
-Inicializa o primeiro nó de Control Plane definindo a URL do VIP e o CIDR de Pods compatível com o Calico (`192.168.0.0/16`).
-
-```yaml
----
-- name: 05 - Inicializa o primeiro Control Plane (kubeadm init)
-  hosts: k8s-control-plane-01
-  become: yes
-  vars:
-    control_plane_endpoint: "10.0.39.50:6443"
-    pod_network_cidr: "192.168.0.0/16"
-  tasks:
-    - name: Executar kubeadm init
-      ansible.builtin.command: >
-        kubeadm init
-        --control-plane-endpoint="{{ control_plane_endpoint }}"
-        --upload-certs
-        --pod-network-cidr="{{ pod_network_cidr }}"
-      args:
-        creates: /etc/kubernetes/admin.conf
-
-    - name: Criar diretorio .kube para o usuario ubuntu
-      ansible.builtin.file:
-        path: /home/ubuntu/.kube
-        state: directory
-        owner: ubuntu
-        group: ubuntu
-        mode: '0755'
-
-    - name: Copiar admin.conf para o diretorio do usuario
-      ansible.builtin.copy:
-        src: /etc/kubernetes/admin.conf
-        dest: /home/ubuntu/.kube/config
-        remote_src: yes
-        owner: ubuntu
-        group: ubuntu
-        mode: '0600'
-```
-
-### Playbook 08 — Adição de Worker Nodes com Idempotência (`08-join-workers.yml`)
-
-```yaml
----
-- name: Obter token de join no primeiro control-plane
-  hosts: k8s-control-plane-01
-  become: true
-  gather_facts: false
-  tasks:
-    - name: Gerar comando de join para os workers
-      ansible.builtin.command: kubeadm token create --print-join-command
-      register: join_worker_cmd_output
-
-    - name: Definir join_worker_cmd em memoria
-      ansible.builtin.set_fact:
-        join_worker_cmd: "{{ join_worker_cmd_output.stdout }}"
-
-- name: Adicionar workers ao cluster
-  hosts: k8s_workers
-  become: true
-  gather_facts: true
-  tasks:
-    - name: Executar kubeadm join para workers
-      ansible.builtin.command: "{{ hostvars['k8s-control-plane-01']['join_worker_cmd'] }}"
-      args:
-        creates: /etc/kubernetes/kubelet.conf
-```
-
-### Playbook 12 — Instalação Resiliente do MetalLB (`12-instala-metallb.yml`)
-
-```yaml
----
-- name: 12 - Instala MetalLB LoadBalancer via Helm
-  hosts: k8s-control-plane-01
-  become: yes
-  vars:
-    kubeconfig_path: "/etc/kubernetes/admin.conf"
-    metallb_namespace: "metallb-system"
-
-  tasks:
-    - name: Adicionar repositorio Helm do MetalLB
-      kubernetes.core.helm_repository:
-        name: metallb
-        repo_url: "metallb-helm-repository-url"
-
-    - name: Implantar Chart Helm do MetalLB
-      kubernetes.core.helm:
-        name: metallb
-        chart_ref: metallb/metallb
-        release_namespace: "{{ metallb_namespace }}"
-        create_namespace: true
-        state: present
-        wait: yes
-        kubeconfig: "{{ kubeconfig_path }}"
-
-    - name: Aguardar pods do MetalLB ficarem Ready
-      ansible.builtin.command: >
-        kubectl wait --namespace {{ metallb_namespace }}
-        --for=condition=ready pod
-        --selector=app.kubernetes.io/component=controller
-        --timeout=120s
-        --kubeconfig={{ kubeconfig_path }}
-      changed_when: false
-
-    - name: Criar configuracao de IPAddressPool e L2Advertisement
-      ansible.builtin.copy:
-        dest: /tmp/metallb-config.yaml
-        content: |
-          apiVersion: metallb.io/v1beta1
-          kind: IPAddressPool
-          metadata:
-            name: first-pool
-            namespace: metallb-system
-          spec:
-            addresses:
-              - 10.0.39.200-10.0.39.250
-          ---
-          apiVersion: metallb.io/v1beta1
-          kind: L2Advertisement
-          metadata:
-            name: l2-adv
-            namespace: metallb-system
-          spec:
-            ipAddressPools:
-              - first-pool
-
-    - name: Aplicar manifesto IPAddressPool com retentativas (Webhook Readiness)
-      ansible.builtin.command: >
-        kubectl apply -f /tmp/metallb-config.yaml
-        --kubeconfig={{ kubeconfig_path }}
-      register: metallb_config_output
-      until: metallb_config_output.rc == 0
-      retries: 10
-      delay: 6
-```
-
-### Playbook 13 — Traefik Ingress Controller com Dashboard Isolado (`13-instala-traefik-ingress.yml`)
-
-```yaml
----
-- name: 13 - Instala Traefik Ingress Controller via Helm
-  hosts: k8s-control-plane-01
-  become: yes
-  vars:
-    traefik_namespace: "traefik"
-    kubeconfig_path: "/etc/kubernetes/admin.conf"
-    dashboard_domain: "traefik-k8s.nverse.local"
-
-  tasks:
-    - name: Adicionar repositorio Helm do Traefik
-      kubernetes.core.helm_repository:
-        name: traefik
-        repo_url: "traefik-helm-repository-url"
-
-    - name: Implantar Chart Helm do Traefik
-      kubernetes.core.helm:
-        name: traefik
-        chart_ref: traefik/traefik
-        release_namespace: "{{ traefik_namespace }}"
-        create_namespace: true
-        state: present
-        wait: yes
-        kubeconfig: "{{ kubeconfig_path }}"
-        values:
-          ingressRoute:
-            dashboard:
-              enabled: true
-
-    - name: Criar manifesto do IngressRoute para o Dashboard do Traefik
-      ansible.builtin.copy:
-        dest: /tmp/traefik-dashboard-ingress.yaml
-        content: |
-          apiVersion: traefik.io/v1alpha1
-          kind: IngressRoute
-          metadata:
-            name: traefik-dashboard
-            namespace: {{ traefik_namespace }}
-          spec:
-            entryPoints:
-              - web
-            routes:
-              - match: Host(`{{ dashboard_domain }}`)
-                kind: Rule
-                services:
-                  - name: api@internal
-                    kind: TraefikService
-
-    - name: Aplicar IngressRoute do Dashboard no Kubernetes
-      ansible.builtin.command: >
-        kubectl apply -f /tmp/traefik-dashboard-ingress.yaml
-        --kubeconfig={{ kubeconfig_path }}
-      register: dashboard_ingress_output
-      until: dashboard_ingress_output.rc == 0
-      retries: 5
-      delay: 4
-
-    - name: Obter IP do servico Traefik via kubectl
-      ansible.builtin.command: >
-        kubectl get svc traefik -n {{ traefik_namespace }}
-        --kubeconfig={{ kubeconfig_path }}
-        -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
-      register: traefik_ip
-      changed_when: false
-
-    - name: Exibir instrucoes de acesso ao Dashboard
-      ansible.builtin.debug:
-        msg:
-          - "Traefik Ingress Controller ativo no IP da rede: {{ traefik_ip.stdout | default('Pendente') }}"
-          - "Adicione no seu /etc/hosts local: {{ traefik_ip.stdout }} {{ dashboard_domain }}"
-          - "Acesse o Dashboard em: http://{{ dashboard_domain }}/dashboard/"
-```
-
-### Playbook 16 — Aplicação de Teste HTTPS com TLS Cert-Manager (`16-deploy-aplicacao-teste-https.yml`)
-
-```yaml
----
-- name: 16 - Deploy Aplicacao Teste HTTPS (whoami)
-  hosts: k8s-control-plane-01
-  become: yes
-  vars:
-    kubeconfig_path: "/etc/kubernetes/admin.conf"
-    domain_name: "whoami-k8s.nverse.local"
-
-  tasks:
-    - name: Criar manifesto da aplicacao de teste com Ingress TLS
-      ansible.builtin.copy:
-        dest: /tmp/whoami-ingress.yaml
-        content: |
-          ---
-          apiVersion: apps/v1
-          kind: Deployment
-          metadata:
-            name: whoami-test
-            namespace: default
-          spec:
-            replicas: 1
-            selector:
-              matchLabels:
-                app: whoami-test
-            template:
-              metadata:
-                labels:
-                  app: whoami-test
-              spec:
-                containers:
-                  - name: whoami
-                    image: traefik/whoami:v1.10.1
-                    ports:
-                      - containerPort: 80
-          ---
-          apiVersion: v1
-          kind: Service
-          metadata:
-            name: whoami-service
-            namespace: default
-          spec:
-            ports:
-              - port: 80
-                targetPort: 80
-            selector:
-              app: whoami-test
-          ---
-          apiVersion: networking.k8s.io/v1
-          kind: Ingress
-          metadata:
-            name: whoami-ingress
-            namespace: default
-            annotations:
-              cert-manager.io/cluster-issuer: internal-ca-issuer
-          spec:
-            ingressClassName: traefik
-            tls:
-              - hosts:
-                  - {{ domain_name }}
-                secretName: whoami-nverse-tls
-            rules:
-              - host: {{ domain_name }}
-                http:
-                  paths:
-                    - path: /
-                      pathType: Prefix
-                      backend:
-                        service:
-                          name: whoami-service
-                          port:
-                            number: 80
-
-    - name: Aplicar manifesto no Kubernetes via kubectl
-      ansible.builtin.command: >
-        kubectl apply -f /tmp/whoami-ingress.yaml
-        --kubeconfig={{ kubeconfig_path }}
-
-    - name: Aguardar emissao do certificado TLS pelo Cert-Manager
-      ansible.builtin.command: >
-        kubectl get certificate whoami-nverse-tls
-        --kubeconfig={{ kubeconfig_path }}
-      register: cert_status
-      until: "'True' in cert_status.stdout"
-      retries: 10
-      delay: 3
-      changed_when: false
-
-    - name: Exibir confirmacao de prontidao do Certificado
-      ansible.builtin.debug:
-        msg: "{{ cert_status.stdout }}"
-```
-
----
-
-## 5. Mapeamento de Task Templates no Ansible Semaphore
-
-Para executar a automação de forma visual no **Ansible Semaphore**, utilize o mapeamento de tarefas abaixo:
-
-| ID | Nome do Template | Playbook Filename | Inventário |
+| Branch | Modelo de ETCD | Sistema(s) Operacional(is) | Recursos no Terraform |
 | :--- | :--- | :--- | :--- |
-| **00** | `00 - Prepara Sistema Operacional` | `playbooks/00-base/00-prepara-so.yml` | `production.ini` |
-| **01** | `01 - Configura Servidor NFS` | `playbooks/01-storage/01-configura-nfs-server.yml` | `production.ini` |
-| **02** | `02 - Configura Keepalived (VIP)` | `playbooks/02-loadbalancer/02-configura-keepalived.yml` | `production.ini` |
-| **03** | `03 - Configura HAProxy (LB 6443)` | `playbooks/02-loadbalancer/03-configura-haproxy.yml` | `production.ini` |
-| **04** | `04 - Prepara Prereqs Kubernetes` | `playbooks/03-kubernetes/04-prepara-k8s-prereqs.yml` | `production.ini` |
-| **05** | `05 - Init Control Plane 01` | `playbooks/03-kubernetes/05-init-control-plane-01.yml` | `production.ini` |
-| **06** | `06 - Gera Tokens e Upload Certs` | `playbooks/03-kubernetes/06-gera-tokens-join.yml` | `production.ini` |
-| **07** | `07 - Join Control Planes Secundarios` | `playbooks/03-kubernetes/07-join-control-planes.yml` | `production.ini` |
-| **08** | `08 - Join Worker Nodes` | `playbooks/03-kubernetes/08-join-workers.yml` | `production.ini` |
-| **09** | `09 - Instala CNI Calico` | `playbooks/03-kubernetes/09-instala-cni-calico.yml` | `production.ini` |
-| **10** | `10 - Instala NFS Provisioner` | `playbooks/03-kubernetes/10-instala-nfs-provisioner.yml` | `production.ini` |
-| **11** | `11 - Instala Metrics Server` | `playbooks/03-kubernetes/11-instala-metrics-server.yml` | `production.ini` |
-| **12** | `12 - Instala MetalLB` | `playbooks/03-kubernetes/12-instala-metallb.yml` | `production.ini` |
-| **13** | `13 - Instala Traefik Ingress` | `playbooks/03-kubernetes/13-instala-traefik-ingress.yml` | `production.ini` |
-| **14** | `14 - Instala Cert-Manager` | `playbooks/03-kubernetes/14-instala-cert-manager.yml` | `production.ini` |
-| **15** | `15 - Configura ClusterIssuer CA` | `playbooks/03-kubernetes/15-configura-cluster-issuer-ca.yml` | `production.ini` |
-| **16** | `16 - Teste Aplicacao HTTPS` | `playbooks/03-kubernetes/16-deploy-aplicacao-teste-https.yml` | `production.ini` |
-| **MASTER** | `00 - Esteira Completa` | `site.yml` | `production.ini` |
+| **`main`** | *Stacked* (pods no Control Plane) | Ubuntu (homogêneo) | 10 recursos (9 VMs + `inventory.yml`) |
+| **`dev`** | Externo dedicado (`systemd`) | Debian 12 (homogêneo, template `8200`) | 13 recursos (12 VMs + `inventory.yml`) |
+| **`prod`** | **Externo dedicado (`systemd`)** | **Multi-SO: Ubuntu 26 + Debian 12 + Oracle Linux 9** | **13 recursos** (12 VMs + `inventory.yml`) |
+
+Na branch **`prod`**, cada camada crítica opera em uma distribuição específica:
+* **Control Planes (`k8s_control_planes`):** Ubuntu 26 (família Debian / `apt`) — template `8000`.
+* **Infraestrutura Auxiliar e ETCD (`k8s_haproxy`, `k8s_nfs`, `k8s_etcd`):** Debian 12 (família Debian / `apt`) — template `8200`.
+* **Worker Nodes (`k8s_workers`):** Oracle Linux 9 (família RedHat / `dnf`) — template `8300`.
 
 ---
 
-## 6. Guia de Validação e Troubleshooting
+## 2. Topologia de Rede e Inventário (`10.0.39.0/24`)
 
-### 1. Testes de Diagnóstico no Cluster Kubernetes
+Todos os nós utilizam a sub-rede `10.0.39.0/24` com acesso de alta disponibilidade à API do Kubernetes protegido pelo VIP **`10.0.39.50:6443`** (`k8s-api.nverse.local`).
 
-Execute os comandos de verificação no nó `k8s-control-plane-01`:
+| Hostname | VM ID | IP | Grupo Ansible | Papel / Função | Template / SO |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| `k8s-haproxy-01` | `9400` | `10.0.39.41/24` | `k8s_haproxy` | Load Balancer Master (Keepalived + HAProxy) | `8200` (`debian-12`) |
+| `k8s-haproxy-02` | `9401` | `10.0.39.42/24` | `k8s_haproxy` | Load Balancer Backup (Keepalived + HAProxy) | `8200` (`debian-12`) |
+| **VIP (Virtual IP)** | — | `10.0.39.50` | — | IP Virtual Flutuante da API (`6443`) | Keepalived VRRP |
+| `k8s-control-plane-01` | `9402` | `10.0.39.43/24` | `k8s_control_planes` | Control Plane 01 (`kubeadm init`) | `8000` (`ubuntu-26`) |
+| `k8s-control-plane-02` | `9403` | `10.0.39.44/24` | `k8s_control_planes` | Control Plane 02 | `8000` (`ubuntu-26`) |
+| `k8s-control-plane-03` | `9404` | `10.0.39.45/24` | `k8s_control_planes` | Control Plane 03 | `8000` (`ubuntu-26`) |
+| `k8s-worker-01` | `9405` | `10.0.39.61/24` | `k8s_workers` | Worker Node 01 | `8300` (`oracle-linux-9`) |
+| `k8s-worker-02` | `9406` | `10.0.39.62/24` | `k8s_workers` | Worker Node 02 | `8300` (`oracle-linux-9`) |
+| `k8s-worker-03` | `9407` | `10.0.39.63/24` | `k8s_workers` | Worker Node 03 | `8300` (`oracle-linux-9`) |
+| `k8s-nfs-01` | `9408` | `10.0.39.70/24` | `k8s_nfs` | Servidor NFS Compartilhado | `8200` (`debian-12`) |
+| `k8s-etcd-01` | `9409` | `10.0.39.71/24` | `k8s_etcd` | Nó Dedicado ETCD 01 (Membro Raft) | `8200` (`debian-12`) |
+| `k8s-etcd-02` | `9410` | `10.0.39.72/24` | `k8s_etcd` | Nó Dedicado ETCD 02 (Membro Raft) | `8200` (`debian-12`) |
+| `k8s-etcd-03` | `9411` | `10.0.39.73/24` | `k8s_etcd` | Nó Dedicado ETCD 03 (Membro Raft) | `8200` (`debian-12`) |
+| **MetalLB Pool** | — | `10.0.39.200 - 10.0.39.250` | — | Pool L2 para serviços `LoadBalancer` | Kubernetes CRD |
+
+---
+
+## 3. Provisionamento com Terraform
+
+### 3.1. Adaptação Multi-Template
+Nos arquivos `variables.tf`, `terraform.tfvars` e `main.tf`, o template único foi substituído por mapeamento de `template_id` e `os_tag` por papel dentro de `locals.k8s_nodes`, permitindo clonar `8000`, `8200` e `8300` em um único `terraform apply` e gerar o arquivo `ansible/inventory.yml` com os cinco grupos separados.
+
+### 3.2. Criação da Branch e Subida das VMs
+Caso exista um ambiente anterior ocupando os mesmos VM IDs (`9400`–`9411`) e IPs, remova-o antes de aplicar a nova topologia:
 
 ```bash
-# Verificar status dos nós do cluster
-kubectl get nodes -o wide
-
-# Verificar saúde de todos os pods de infraestrutura
-kubectl get pods -A
-
-# Validar o IP de LoadBalancer retornado pelo MetalLB
-kubectl get svc -n traefik
-
-# Validar certificados emitidos pelo Cert-Manager
-kubectl get certificate -A
+git checkout -b prod
+terraform destroy -auto-approve
+terraform plan
+terraform apply -parallelism=1 -auto-approve
 ```
 
-### 2. Principais Problemas Solucionados e Dicas de Troubleshooting
+### 3.3. Distribuição de Chaves SSH e Teste Ansible
+Atualize as chaves SSH nos 12 nós (`10.0.39.{41..45}`, `{61..63}`, `{70..73}`) e valide a conectividade:
 
-#### A. Erro de Webhook no MetalLB (`Internal error occurred: failed calling webhook`)
-* **Causa:** O controller do MetalLB é implantado via Helm, mas a sua API de validação (`ValidatingWebhookConfiguration`) demora alguns segundos para inicializar os certificados internos antes de aceitar objetos `IPAddressPool`.
-* **Solução:** Adicionada a task de espera `kubectl wait` combinada com o parâmetro `until` e `retries` no `kubectl apply` da playbook `12-instala-metallb.yml`.
+```bash
+for ip in 10.0.39.{41..45} 10.0.39.{61..63} 10.0.39.{70..73}; do
+  ssh-keygen -R $ip 2>/dev/null
+  ssh-copy-id -i ~/.ssh/id_terraform.pub -o StrictHostKeyChecking=no connect@$ip
+done
 
-#### B. Erro de Re-execução do `kubeadm join` (`/etc/kubernetes/kubelet.conf already exists`)
-* **Causa:** Tentar rodar a esteira do Ansible em um cluster que já passou pelo procedimento de join causava erro de execução.
-* **Solução:** Incluído o parâmetro `args: creates: /etc/kubernetes/kubelet.conf` nas playbooks 07 e 08, garantindo idempotência total.
-
-#### C. Conflito de Nomes DNS entre Docker Swarm e Kubernetes
-* **Causa:** Caso exista uma stack antiga do Traefik no Swarm respondendo pelo domínio `traeffik.nverse.local`, o navegador e a rede local tentarão acessar o ambiente antigo.
-* **Solução:** Padronização do subdomínio do Kubernetes com o sufixo `-k8s.nverse.local`:
-  * Dashboard do Traefik K8s: `http://traefik-k8s.nverse.local/dashboard/`
-  * Aplicação de Teste HTTPS: `https://whoami-k8s.nverse.local`
-
-#### D. Mapeamento de Hosts na Máquina Cliente
-Adicione a seguinte entrada no arquivo `/etc/hosts` da máquina física (onde o navegador é executado):
-
-```text
-10.0.39.200 traefik-k8s.nverse.local whoami-k8s.nverse.local
+cd ansible && ansible all -i inventory.yml -m ping
 ```
 
 ---
 
-## 7. Conclusão e Próximos Passos
+## 4. Orquestração Multi-SO com Ansible
 
-Com esta esteira declarativa e totalmente orquestrada, seu ambiente Kubernetes de Alta Disponibilidade no Proxmox VE torna-se reprodutível em poucos minutos com apenas um clique no Ansible Semaphore via `site.yml`.
+Os playbooks utilizam `ansible_facts['os_family']` (padrão compatível com `ansible-core >= 2.24`, evitando avisos de depreciação de `ansible_os_family`) para alternar entre `apt` (família `Debian`) e `dnf` (família `RedHat`).
 
-A infraestrutura conta com:
-* **Alta Disponibilidade no Control Plane:** VRRP Keepalived + HAProxy no IP `10.0.39.50`.
-* **Roteamento de Entrada e Ingress:** MetalLB (pool `10.0.39.200-250`) + Traefik Ingress.
-* **Segurança Automática:** Cert-Manager gerando TLS via autoridade certificadora (CA) interna.
-* **Armazenamento Persistente:** StorageClass dinâmica provisionada via NFS Server.
+### 4.1. Gerenciamento Unificado de Updates (`manage_updates.yml`)
+Os antigos playbooks `check_update.yml`, `patch_linux.yml` e `verify_patch.yml` foram unificados em `playbooks/00-base/manage_updates.yml` com controle por tags:
 
-O ambiente está pronto para receber workloads de produção e a stack de observabilidade com Zabbix, Prometheus e Grafana!
+* **`Debian` (Ubuntu / Debian):** usa `ansible.builtin.apt` e verifica `/var/run/reboot-required`.
+* **`RedHat` (Oracle Linux 9):** garante `dnf-utils` em tarefa separada antes do upgrade (`name: "*"`, `state: latest`) para evitar conflitos de *depsolve*, e verifica reboot via `needs-restarting -r`.
+
+```bash
+# Verificar atualizações disponíveis
+ansible-playbook -i inventory.yml playbooks/00-base/manage_updates.yml --tags check
+
+# Aplicar patches
+ansible-playbook -i inventory.yml playbooks/00-base/manage_updates.yml --tags patch
+
+# Verificar pendências e necessidade de reboot
+ansible-playbook -i inventory.yml playbooks/00-base/manage_updates.yml --tags verify
+```
+
+### 4.2. Preparação Base do SO (`00-prepara-so.yml`)
+Executa nos 12 nós:
+* Desativa SWAP (`swapoff -a` e regex genérica no `/etc/fstab` para Debian/Ubuntu e Oracle Linux 9).
+* Carrega os módulos `overlay` e `br_netfilter` e configura parâmetros `sysctl` (`ip_forward = 1`, `bridge-nf-call-iptables = 1`).
+* **Ajustes Oracle Linux 9 (`RedHat`):** coloca SELinux em modo `permissive` (`setenforce 0` e `/etc/selinux/config`), para e desabilita o `firewalld`, instala `nfs-utils` e `oracle-epel-release-el9` para habilitar o Fish Shell.
+* Configura Fish Shell padrão e entrada `10.0.39.50 k8s-api.nverse.local k8s-api` no `/etc/hosts`.
+
+```bash
+ansible-playbook -i inventory.yml playbooks/00-base/00-prepara-so.yml
+```
+
+### 4.3. Storage NFS e Load Balancer (Debian 12)
+```bash
+# Executar sem --check para que o pacote nfs-kernel-server exista antes da checagem do systemd
+ansible-playbook -i inventory.yml playbooks/01-storage/01-configura-nfs-server.yml
+ansible-playbook -i inventory.yml playbooks/02-loadbalancer/03-configura-haproxy.yml
+```
+*(Dica: caso o módulo `ansible.posix.sysctl` emita aviso de depreciação no playbook do HAProxy, atualize a collection com `ansible-galaxy collection install ansible.posix --upgrade` ou grave `net.ipv4.ip_nonlocal_bind = 1` em `/etc/sysctl.d/`.)*
+
+### 4.4. Pré-requisitos Kubernetes Multi-SO (`04-prepara-k8s-prereqs.yml`)
+Executa nos Control Planes (**Ubuntu 26**) e Workers (**Oracle Linux 9**):
+* **`Debian` (Ubuntu 26):** configura chaves e repositórios `apt` do `containerd` e do Kubernetes `v1.37`.
+* **`RedHat` (Oracle Linux 9):** instala `conntrack-tools`, `iproute-tc`, `socat`, `tar`, `wget` e `ca-certificates` (sem `curl`, evitando conflito com `curl-minimal`), adiciona o repositório `docker-ce.repo` para o `containerd.io` e o repositório oficial RPM do Kubernetes `v1.37` (`pkgs.k8s.io/core:/stable:/v1.37/rpm/`).
+* **`SystemdCgroup = true`:** verifica explicitamente a presença de `SystemdCgroup = true` em `/etc/containerd/config.toml` e regenera a configuração completa caso necessário, evitando loops de `SandboxChanged` no `kubelet`.
+
+```bash
+ansible-playbook -i inventory.yml playbooks/03-kubernetes/04-prepara-k8s-prereqs.yml
+```
+
+### 4.5. ETCD Externo, Bootstrap, Join e Validação
+```bash
+# 1. Subir ETCD v3.5.24 nos 3 nós Debian 12 e copiar PKI cliente para /etc/etcd-client-pki/ nos Control Planes
+ansible-playbook -i inventory.yml playbooks/03-kubernetes/04b-instala-etcd-externo.yml
+
+# 2. Inicializar Control Plane 01 com /tmp/kubeadm-config.yaml (bloco etcd.external)
+ansible-playbook -i inventory.yml playbooks/03-kubernetes/05-init-control-plane-01.yml
+
+# 3. Ingressar Control Planes secundários (Ubuntu 26) e Workers (Oracle Linux 9)
+ansible-playbook -i inventory.yml playbooks/03-kubernetes/07-join-control-planes.yml
+ansible-playbook -i inventory.yml playbooks/03-kubernetes/08-join-workers.yml
+```
+
+---
+
+## 5. Validação Final e Publicação no Git
+
+Após a execução de toda a esteira (incluindo CNI, NFS Provisioner, MetalLB, Ingress, Cert-Manager, Metrics Server, RBAC e validação E2E):
+
+* **RBAC validado no `k8s-control-plane-01`:** namespace `desenvolvimento`, ServiceAccount `dev-user-sa`, Role `dev-pod-reader-role`, RoleBinding `dev-pod-reader-binding` (`list pods: yes`, `delete pods: no`).
+* **Verificação do cluster:**
+  ```bash
+  kubectl get nodes -o wide
+  kubectl get pods -A
+  ```
+
+Para registrar a entrega na branch `prod` sem enviar backups locais (`*.tf3`):
+
+```bash
+git status
+git add main.tf terraform.tfvars variables.tf ansible/ Tutorial-Kubernetes-Proxmox-HA.md
+git commit -m "feat(prod): cluster K8s HA multi-SO (Ubuntu 26, Debian 12, Oracle Linux 9)"
+git push -u origin prod
+```
