@@ -154,3 +154,20 @@
         path: /etc/hosts
         line: "10.0.39.50 k8s-api.nverse.local k8s-api"
         state: present
+
+    - name: Verificar templates do Cloud-Init para /etc/hosts
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /etc/cloud/templates/hosts.redhat.tmpl
+        - /etc/cloud/templates/hosts.debian.tmpl
+        - /etc/cloud/templates/hosts.ubuntu.tmpl
+      register: cloud_init_hosts_templates
+
+    - name: Persistir resolução local do k8s-api nos templates do Cloud-Init (sobrevive a reboots)
+      ansible.builtin.lineinfile:
+        path: "{{ item.stat.path }}"
+        line: "10.0.39.50 k8s-api.nverse.local k8s-api"
+        state: present
+      loop: "{{ cloud_init_hosts_templates.results }}"
+      when: item.stat.exists

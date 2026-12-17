@@ -213,6 +213,8 @@
           [Service]
           User=etcd
           Type=notify
+          IOSchedulingClass=best-effort
+          IOSchedulingPriority=0
           ExecStart=/usr/local/bin/etcd \
             --name={{ inventory_hostname }} \
             --data-dir=/var/lib/etcd \
@@ -230,20 +232,23 @@
             --advertise-client-urls=https://{{ ansible_host }}:2379 \
             --initial-cluster-token=etcd-cluster-k8s \
             --initial-cluster={% for host in groups['k8s_etcd'] %}{{ host }}=https://{{ hostvars[host]['ansible_host'] }}:2380{% if not loop.last %},{% endif %}{% endfor %} \
-            --initial-cluster-state=new
+            --initial-cluster-state=new \
+            --heartbeat-interval=250 \
+            --election-timeout=2500
           Restart=always
           RestartSec=5
           LimitNOFILE=65536
 
           [Install]
           WantedBy=multi-user.target
+      register: etcd_service_unit
 
     - name: Recarregar systemd, habilitar e iniciar/reiniciar o serviço etcd
       ansible.builtin.systemd:
         name: etcd
         daemon_reload: yes
         enabled: yes
-        state: "{{ 'restarted' if etcd_needs_install | default(false) else 'started' }}"
+        state: "{{ 'restarted' if (etcd_needs_install | default(false) or etcd_service_unit.changed) else 'started' }}"
 
 - name: "04b.4 - Validar saúde do quórum etcd"
   hosts: k8s-etcd-01
